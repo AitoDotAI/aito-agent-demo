@@ -9,6 +9,7 @@ Reuses the Azure client + retry/param-fallback from llm_agent.get_agent().
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import time
@@ -175,6 +176,31 @@ def clean_history(history: Any) -> list[dict]:
             if isinstance(m, dict) and m.get("role") in CLIENT_ROLES and isinstance(m.get("content"), str)]
 
 
+# Per-request usage counter. run_turn adds each model call's tokens here as soon
+# as the call returns, so the caller can charge the daily budget for what was
+# actually spent even when the turn raises part-way (a malformed tool argument,
+# an upstream error). Before, tokens were reported only on success, a budget
+# bypass (review of aito-agent-demo #52).
+_TURN_USAGE: contextvars.ContextVar = contextvars.ContextVar("turn_usage", default=None)
+
+
+def start_usage() -> tuple[list[int], contextvars.Token]:
+    """Begin counting [input_tokens, output_tokens] for this request."""
+    acc = [0, 0]
+    return acc, _TURN_USAGE.set(acc)
+
+
+def end_usage(token: contextvars.Token) -> None:
+    _TURN_USAGE.reset(token)
+
+
+def record_usage(input_tokens: int, output_tokens: int) -> None:
+    acc = _TURN_USAGE.get()
+    if acc is not None:
+        acc[0] += int(input_tokens)
+        acc[1] += int(output_tokens)
+
+
 def run_turn(history: list[dict], system: str, tools: list[dict],
              tool_impls: dict[str, Callable[[dict], Any]], enabled: list[str],
              max_steps: int = 5) -> dict:
@@ -219,6 +245,7 @@ def run_turn(history: list[dict], system: str, tools: list[dict],
         if resp.usage:
             in_tok += int(resp.usage.prompt_tokens)
             out_tok += int(resp.usage.completion_tokens)
+            record_usage(resp.usage.prompt_tokens, resp.usage.completion_tokens)
 
         choice = resp.choices[0].message
         calls = choice.tool_calls or []
@@ -268,6 +295,7 @@ def run_turn(history: list[dict], system: str, tools: list[dict],
     if final.usage:
         in_tok += int(final.usage.prompt_tokens)
         out_tok += int(final.usage.completion_tokens)
+        record_usage(final.usage.prompt_tokens, final.usage.completion_tokens)
     return {"reply": plain_dashes(final.choices[0].message.content), "trace": trace, "steps": len(trace),
             "input_tokens": in_tok, "output_tokens": out_tok,
             "latency_ms": round(llm_ms), "cost_usd": cost_usd(in_tok, out_tok)}

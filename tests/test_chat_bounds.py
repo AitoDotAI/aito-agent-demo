@@ -218,3 +218,37 @@ def test_resolve_is_rate_limited_per_ip(client, monkeypatch):
     assert codes == [502, 502, 429]
     # its own bucket: the LLM routes' allowance is untouched
     assert "8.8.8.8 llm" not in A._rl_hits
+
+
+# ── 1b. a turn that fails part-way still pays for the model calls it made ──
+# Review (CPO): run_turn reported tokens only on success, so a client that made
+# the turn raise after the model had been called (e.g. a malformed tool argument)
+# spent LLM tokens without being charged, again and again.
+
+def test_a_turn_that_raises_after_a_model_call_is_still_charged(client, monkeypatch):
+    monkeypatch.setattr(llm_agent, "DAILY_TOKENS", 10_000)
+
+    def fails_after_one_call(messages, impls, enabled):
+        agent_core.record_usage(300, 45)  # what run_turn does after each model call
+        raise ValueError("malformed tool arguments")
+
+    monkeypatch.setattr(sales_agent, "run_turn", fails_after_one_call)
+    r = client.post(CHATS[0], json=_say("hi"))
+    assert r.status_code == 502
+    assert llm_agent.budget_left() == 10_000 - 345
+
+
+def test_run_turn_records_usage_per_model_call_before_it_can_fail(monkeypatch):
+    # One billed model call, then the turn breaks (no choices to read).
+    billed = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30),
+                             choices=[])
+    fake = SimpleNamespace(_deployment="d", _extra={}, _param_sets=lambda: [{}],
+                           _create=lambda base, ex: (billed, 5.0))
+    monkeypatch.setattr(agent_core, "get_agent", lambda: fake)
+    acc, token = agent_core.start_usage()
+    try:
+        with pytest.raises(Exception):
+            agent_core.run_turn([{"role": "user", "content": "hi"}], "sys", [], {}, [])
+    finally:
+        agent_core.end_usage(token)
+    assert acc == [120, 30]

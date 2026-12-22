@@ -1231,11 +1231,22 @@ async def _agent_chat(request: Request, run_turn, impls: dict, all_names: list[s
         get_agent()
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=f"LLM agent unavailable: {e}")
+    # Charge the budget for every model call this turn made, also when it fails
+    # part-way: run_turn records usage per call (agent_core.record_usage).
+    from src.agent_core import end_usage, start_usage
+    acc, usage_token = start_usage()
+    result = None
     try:
         result = run_turn(messages, impls, enabled)
     except Exception as e:  # noqa: BLE001
         raise _upstream_failed("The agent turn", e)
-    spend(int(result.get("input_tokens") or 0) + int(result.get("output_tokens") or 0))
+    finally:
+        end_usage(usage_token)
+        charged = acc[0] + acc[1]
+        reported = (int(result.get("input_tokens") or 0) + int(result.get("output_tokens") or 0)) if result else 0
+        # A run_turn that reports more than it recorded (e.g. a wrapper or stub)
+        # is charged the larger figure: never less than what was actually used.
+        spend(max(charged, reported))
     result["enabled_tools"] = enabled
     result["cost_usd"] = round(result["cost_usd"], 6)
     return result
