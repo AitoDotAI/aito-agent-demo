@@ -161,6 +161,20 @@ def unstated_args(args: dict, spec: dict, trace: list[dict], history: list[dict]
             and not (_said(v, heard, text, aliases) or from_tool(k, v))}
 
 
+#: the only roles a client may send: system, developer and tool messages are the server's own
+CLIENT_ROLES = ("user", "assistant")
+
+
+def clean_history(history: Any) -> list[dict]:
+    """The conversation as the client may state it: {role, content} pairs with role
+    user or assistant and string content. Anything else (another role, a list of
+    content parts, extra fields such as tool_calls) is dropped, not passed on."""
+    if not isinstance(history, list):
+        return []
+    return [{"role": m["role"], "content": m["content"]} for m in history
+            if isinstance(m, dict) and m.get("role") in CLIENT_ROLES and isinstance(m.get("content"), str)]
+
+
 def run_turn(history: list[dict], system: str, tools: list[dict],
              tool_impls: dict[str, Callable[[dict], Any]], enabled: list[str],
              max_steps: int = 5) -> dict:
@@ -171,8 +185,9 @@ def run_turn(history: list[dict], system: str, tools: list[dict],
     """
     agent = get_agent()
     by_name = {t["name"]: t for t in tools}
+    history = clean_history(history)  # the guards below read it too
     msgs: list[dict] = [{"role": "system", "content": system}]
-    msgs += [{"role": m["role"], "content": m.get("content") or ""} for m in history]
+    msgs += history
 
     oai_tools = openai_tools(tools, enabled)
     trace: list[dict] = []
