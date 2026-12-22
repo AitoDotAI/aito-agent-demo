@@ -83,8 +83,10 @@ async def aito_latency_headers(request: Request, call_next):
 _LLM_PATHS = {"/api/resolve-llm", "/api/route", "/api/sales-agent/chat", "/api/company-agent/chat",
               "/api/support/reply"}
 _RL_MAX = 20          # requests
-#: tighter per-path caps: a support reply can be two LLM calls and takes free text
-_RL_MAX_BY_PATH = {"/api/support/reply": 6}
+#: tighter per-path caps: a support reply can be two LLM calls and takes free text.
+#: /api/resolve is no LLM route but takes free text into two Aito _predict calls;
+#: the UI calls it once per /api/resolve-llm, so its own bucket never binds first.
+_RL_MAX_BY_PATH = {"/api/support/reply": 6, "/api/resolve": 60}
 _RL_WINDOW = 60.0     # seconds
 _rl_hits: dict[str, list[float]] = {}
 #: proxies that APPEND to X-Forwarded-For in front of the app: Azure's front end, then
@@ -128,7 +130,7 @@ def _over_limit(request: Request, key_path: str, limit: int) -> bool:
 @app.middleware("http")
 async def rate_limit_llm(request: Request, call_next):
     path = request.url.path
-    if path in _LLM_PATHS:
+    if path in _LLM_PATHS or path in _RL_MAX_BY_PATH:
         if _over_limit(request, path if path in _RL_MAX_BY_PATH else "llm", _RL_MAX_BY_PATH.get(path, _RL_MAX)):
             from fastapi.responses import JSONResponse
             return JSONResponse(
@@ -136,6 +138,14 @@ async def rate_limit_llm(request: Request, call_next):
                 status_code=429,
             )
     return await call_next(request)
+
+
+def _upstream_failed(what: str, e: Exception) -> HTTPException:
+    """A 502 that says which side failed, never how: an upstream error's text can
+    carry its URL, its response body or the LLM provider's request detail. The
+    detail goes to the server log instead."""
+    log.warning("%s failed: %s: %s", what, type(e).__name__, e)
+    return HTTPException(status_code=502, detail=f"{what} failed. Try again in a moment.")
 
 
 def _with_queries(fn):
@@ -166,9 +176,9 @@ def liveness():
 def readiness():
     """Aito-connectivity readiness probe."""
     connected = aito.check_connectivity()
+    # no aito_url: the database's address is not the public's business
     return {
         "status": "ok" if connected else "degraded",
-        "aito_url": aito.base_url,
         "aito_connected": connected,
     }
 
@@ -180,7 +190,7 @@ def schema():
     try:
         return aito.get_schema()
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
 
 
 # ── Resolution route — predict the whole resolution from the ticket ─────
@@ -295,6 +305,7 @@ def resolve(text: str, sender: str = ""):
     one structured parameter that intent needs — both from `{text, sender_domain}`,
     no customer/subscription/invoice lookups. Returns the resolution + calibrated
     confidence + measured Aito latency."""
+    _text_guard(text)
     where: dict = {"text": text}
     if sender:
         where["sender_domain"] = sender
@@ -311,7 +322,7 @@ def resolve(text: str, sender: str = ""):
             param, param_p, param_alts = _top_and_alts(aito.predict("resolutions", where, param_field, limit=3))
         aito_ms = (time.perf_counter() - t0) * 1000
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
     return {
         "text": text,
         "sender": sender,
@@ -338,14 +349,24 @@ class LLMText(_BaseModel):
     sender: str = ""
 
 
-def _llm_guard(text: str) -> None:
-    """Before any LLM call on a public route: a length cap and today's shared budget."""
+def _text_guard(text: str, most: int = _LLM_TEXT_MAX) -> None:
+    """A visitor's free text: not blank, and at most `most` characters."""
+    if not text.strip() or len(text) > most:
+        raise HTTPException(status_code=422, detail=f"Write the message in 1 to {most} characters.")
+
+
+def _budget_guard() -> None:
+    """Refuse an LLM call once today's shared token budget is spent."""
     from src.llm_agent import budget_left
-    if not text.strip() or len(text) > _LLM_TEXT_MAX:
-        raise HTTPException(status_code=422, detail=f"Write the message in 1 to {_LLM_TEXT_MAX} characters.")
     if budget_left() <= 0:
         raise HTTPException(status_code=429, detail="The live LLM side of this demo is paused for today "
                                                     "(its daily budget is used up). Aito's side still works.")
+
+
+def _llm_guard(text: str) -> None:
+    """Before any LLM call on a public route: a length cap and today's shared budget."""
+    _text_guard(text)
+    _budget_guard()
 
 
 @app.post("/api/resolve-llm")
@@ -366,7 +387,7 @@ def resolve_llm(req: LLMText):
     try:
         r = agent.resolve(text)
     except Exception as e:  # noqa: BLE001 — surface any LLM failure as 502
-        raise HTTPException(status_code=502, detail=f"LLM call failed: {e}")
+        raise _upstream_failed("The LLM call", e)
     spend(r.input_tokens + r.output_tokens)
     param_field = INTENT_PARAM.get(r.intent)
     param = r.fields.get(param_field) if param_field else None
@@ -450,7 +471,7 @@ def handoff():
             rows.append({"text": text, "intent": intent, "p": p, "alts": alts,
                          "band": band, "reason": reason, "team": _TEAM.get(intent, "Support")})
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
     counts = {"auto": 0, "assist": 0, "handoff": 0}
     for r in rows:
         counts[r["band"]] += 1
@@ -489,7 +510,7 @@ def route(req: LLMText):
         # tool-routing history lives in `tool_calls` (the company demo owns `tickets`)
         sl = aito.predict("tool_calls", where, "tool", limit=5, select=["$p", "feature"])
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
     hits = sl.get("hits") or []
     shortlist = [{"tool": h.get("feature"), "p": float(h["$p"])} for h in hits if h.get("feature")]
     aito_ms = aito.last_call.ms if aito.last_call else None
@@ -513,7 +534,7 @@ def route(req: LLMText):
         full = _llm(_CATALOG)
         coop = _llm(shortlist_tools) if shortlist_tools else None
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"LLM call failed: {e}")
+        raise _upstream_failed("The LLM call", e)
 
     return {
         "text": text,
@@ -589,7 +610,7 @@ def opportunity(industry: str = "SaaS", client_size: str = "Mid-market", service
         meeting_p = _meeting_p({**out_where, **play}) if None not in play.values() else None
         baseline_p = _meeting_p(out_where)
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
 
     value = _DEAL_VALUE.get(deal_size_band, 100000)
     cost = effort * _DAY_RATE
@@ -1149,15 +1170,59 @@ _COMPANY_TOOL_IMPLS = {
 }
 
 
+#: the chat routes' bounds. The UI sends the whole conversation each turn, so a long
+#: one is trimmed to its latest messages, not refused; only what the visitor just
+#: wrote is refused when too long. One turn runs up to max_steps + 1 completions,
+#: each carrying this history, so these bound the tokens a single request can spend.
+_CHAT_TEXT_MAX = 1000          # the new user message (the UI's samples are under 200)
+_CHAT_MAX_MESSAGES = 20        # earlier messages beyond this are dropped, oldest first
+_CHAT_MSG_MAX = 2000           # each earlier message is cut to this many characters
+_CHAT_BODY_MAX = 256 * 1024    # raw request body, refused with 413 before parsing
+
+
+async def _chat_body(request: Request) -> dict:
+    """The request body as a dict, refused before parsing when it is too large."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > _CHAT_BODY_MAX:
+        raise HTTPException(status_code=413, detail="Request too large.")
+    raw = await request.body()
+    if len(raw) > _CHAT_BODY_MAX:
+        raise HTTPException(status_code=413, detail="Request too large.")
+    try:
+        body = _json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    return body
+
+
+def _chat_history(raw) -> list[dict]:
+    """The client's messages, bounded: user/assistant text only (agent_core.clean_history),
+    the last _CHAT_MAX_MESSAGES of them, each cut to _CHAT_MSG_MAX, ending with the
+    visitor's new message, which must itself fit _CHAT_TEXT_MAX."""
+    from src.agent_core import clean_history
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="messages required")
+    history = clean_history(raw)[-_CHAT_MAX_MESSAGES:]
+    if not history or history[-1]["role"] != "user":
+        raise HTTPException(status_code=400, detail="messages must end with the user's message")
+    _text_guard(history[-1]["content"], _CHAT_TEXT_MAX)
+    return [{**m, "content": m["content"][:_CHAT_MSG_MAX]} for m in history]
+
+
 async def _agent_chat(request: Request, run_turn, impls: dict, all_names: list[str], aito_names: list[str]):
     """Shared one-turn chat handler for the conversational agents. Body:
         {messages: [{role, content}...], aito_enabled?: bool, enabled_tools?: [name]}
-    Leaving the Aito tools out (aito_enabled=false) is the augment-vs-replace toggle."""
-    body = await request.json()
-    messages = body.get("messages") or []
-    if not messages:
-        raise HTTPException(status_code=400, detail="messages required")
-    if body.get("enabled_tools") is not None:
+    Leaving the Aito tools out (aito_enabled=false) is the augment-vs-replace toggle.
+    Bounded like the other LLM routes: today's token budget, the new message's
+    length, and a trimmed, role-whitelisted history (_chat_history)."""
+    from src.llm_agent import spend
+
+    body = await _chat_body(request)
+    messages = _chat_history(body.get("messages"))
+    _budget_guard()
+    if isinstance(body.get("enabled_tools"), list):
         enabled = [n for n in body["enabled_tools"] if n in all_names]
     else:
         enabled = all_names if body.get("aito_enabled", True) else [n for n in all_names if n not in aito_names]
@@ -1166,10 +1231,22 @@ async def _agent_chat(request: Request, run_turn, impls: dict, all_names: list[s
         get_agent()
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=f"LLM agent unavailable: {e}")
+    # Charge the budget for every model call this turn made, also when it fails
+    # part-way: run_turn records usage per call (agent_core.record_usage).
+    from src.agent_core import end_usage, start_usage
+    acc, usage_token = start_usage()
+    result = None
     try:
         result = run_turn(messages, impls, enabled)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"agent turn failed: {e}")
+        raise _upstream_failed("The agent turn", e)
+    finally:
+        end_usage(usage_token)
+        charged = acc[0] + acc[1]
+        reported = (int(result.get("input_tokens") or 0) + int(result.get("output_tokens") or 0)) if result else 0
+        # A run_turn that reports more than it recorded (e.g. a wrapper or stub)
+        # is charged the larger figure: never less than what was actually used.
+        spend(max(charged, reported))
     result["enabled_tools"] = enabled
     result["cost_usd"] = round(result["cost_usd"], 6)
     return result
@@ -1237,7 +1314,7 @@ def company_360(industry: str = "", size: str = "", plan: str = ""):
                 kpis.append({"key": kpi, **r})  # key = the kpi id; r["kpi"] is its label
             spotlight = spot_future.result()
         except AitoError as e:
-            raise HTTPException(status_code=502, detail=str(e))
+            raise _upstream_failed("Aito", e)
     # the parts that fell back to empty on an Aito error, so a hollow view is visible as one
     degraded = [f"causes:{k['key']}" for k in kpis if k.get("causes_unavailable")]
     if spotlight and spotlight.get("graph_unavailable"):
@@ -1263,7 +1340,7 @@ def governance_rules(log: str = "resolutions"):
         try:
             _GOV_CACHE[log] = mine_rules(aito, log)
         except AitoError as e:
-            raise HTTPException(status_code=502, detail=str(e))
+            raise _upstream_failed("Aito", e)
     return {**_GOV_CACHE[log], "logs": {k: v["label"] for k, v in LOGS.items()}}
 
 
@@ -1359,7 +1436,7 @@ def _envelope_for(ticket_id: str, text: str | None) -> dict:
     try:
         out = envelope(_support_client(), ticket, steps)
     except AitoError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _upstream_failed("Aito", e)
     out["_queries"] = query_log.current()[before:]  # cached with the value, so a cache hit shows them too
     out["edited"] = key[2] is not None
     if out["edited"]:
@@ -1409,7 +1486,7 @@ def support_reply(req: ReplyRequest):
             hits = _support_client().query(table="kb_articles", where={"article_id": step["kb"]["value"]},
                                            select=["article_id", "title", "body"], limit=1).get("hits") or []
         except AitoError as e:
-            raise HTTPException(status_code=502, detail=str(e))
+            raise _upstream_failed("Aito", e)
         kb = hits[0] if hits else None
     from openai import OpenAIError
     options = sorted({t["resolution"] for t in load_incoming()["tickets"].values()})
